@@ -11,7 +11,7 @@ from behind_bars_pulse.config import get_settings
 log = structlog.get_logger()
 
 
-async def verify_oidc_token(request: Request) -> str | None:
+def verify_oidc_token(request: Request) -> str | None:
     """Verify OIDC token from Cloud Scheduler.
 
     Returns the verified email/subject if valid, None if no authentication required.
@@ -53,11 +53,11 @@ async def verify_oidc_token(request: Request) -> str | None:
         # Verify issuer
         issuer = claims.get("iss")
         if issuer not in ("https://accounts.google.com", "accounts.google.com"):
-            log.warning("oidc_invalid_issuer", issuer=issuer)
+            log.warning("oidc_invalid_issuer")
             raise HTTPException(status_code=401, detail="Invalid token issuer")
 
         email = claims.get("email", claims.get("sub"))
-        log.info("oidc_verified", email=email)
+        log.info("oidc_verified")
         return email
 
     except ImportError as e:
@@ -66,7 +66,7 @@ async def verify_oidc_token(request: Request) -> str | None:
             status_code=500, detail="OIDC verification not available (google-auth not installed)"
         ) from e
     except ValueError as e:
-        log.warning("oidc_invalid_token", error=str(e))
+        log.warning("oidc_invalid_token")
         raise HTTPException(status_code=401, detail="Invalid OIDC token") from e
 
 

@@ -354,6 +354,11 @@ class WeeklyDigest(Base):
 
     __tablename__ = "weekly_digests"
 
+    # Deferred so public archive reads continue during the additive migration.
+    delivery_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="legacy", deferred=True
+    )
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     week_start: Mapped[date] = mapped_column(Date, nullable=False)
     week_end: Mapped[date] = mapped_column(Date, nullable=False, unique=True, index=True)

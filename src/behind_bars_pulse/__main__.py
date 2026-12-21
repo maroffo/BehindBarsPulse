@@ -133,7 +133,7 @@ def cmd_weekly(args: argparse.Namespace) -> int:
     Fetches bulletins and active subscribers from database.
     """
     from behind_bars_pulse.email.sender import EmailSender
-    from behind_bars_pulse.newsletter.weekly import run_weekly_pipeline
+    from behind_bars_pulse.newsletter.weekly import deliver_weekly, run_weekly_pipeline
 
     log = structlog.get_logger()
     log.info("cmd_weekly_start")
@@ -141,9 +141,8 @@ def cmd_weekly(args: argparse.Namespace) -> int:
     reference_date = date.fromisoformat(args.date) if args.date else date.today()
 
     try:
-        result = run_weekly_pipeline(reference_date)
-
         if args.dry_run:
+            result = run_weekly_pipeline(reference_date)
             sender = EmailSender()
             preview_path = sender.save_preview(
                 result.email_context,
@@ -153,35 +152,16 @@ def cmd_weekly(args: argparse.Namespace) -> int:
             )
             log.info(
                 "weekly_dry_run_complete",
-                title=result.content.weekly_title,
                 preview=str(preview_path),
             )
         else:
-            if not result.recipients:
-                log.warning("no_active_subscribers")
-                print("\nNo active subscribers found in database.\n")
-                return 0
-
-            log.info("sending_to_subscribers", count=len(result.recipients))
-            sender = EmailSender()
-            sender.send(
-                result.email_context,
-                recipients=result.recipients,
-                html_template="weekly_digest_template.html",
-                txt_template="weekly_digest_template.txt",
-            )
-            log.info("weekly_digest_sent", recipient_count=len(result.recipients))
+            status = deliver_weekly(reference_date)
+            log.info("weekly_delivery_result", status=status)
 
         log.info("cmd_weekly_complete")
         return 0
-
-    except ValueError as e:
-        log.error("weekly_generation_failed", error=str(e))
-        return 1
-    except Exception as e:
-        if _handle_gcp_auth_error(e, log):
-            return 1
-        log.exception("cmd_weekly_failed")
+    except Exception as exc:
+        log.error("cmd_weekly_failed", error_type=type(exc).__name__)
         return 1
 
 

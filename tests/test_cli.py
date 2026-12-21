@@ -257,47 +257,9 @@ class TestCmdWeekly:
 
         assert result == 1
 
-    @patch("behind_bars_pulse.email.sender.EmailSender")
-    @patch("behind_bars_pulse.newsletter.weekly.run_weekly_pipeline")
-    def test_send_mode_passes_weekly_templates(
-        self,
-        mock_pipeline: MagicMock,
-        mock_sender_cls: MagicMock,
-        pipeline_result: WeeklyPipelineResult,
-    ) -> None:
-        """cmd_weekly send mode passes weekly templates to sender.send()."""
-        mock_pipeline.return_value = pipeline_result
-
-        mock_sender = MagicMock()
-        mock_sender_cls.return_value = mock_sender
-
-        args = argparse.Namespace(date="2026-02-10", dry_run=False)
-        result = cmd_weekly(args)
-
-        assert result == 0
-        mock_sender.send.assert_called_once()
-        call_kwargs = mock_sender.send.call_args
-        assert call_kwargs.kwargs["html_template"] == "weekly_digest_template.html"
-        assert call_kwargs.kwargs["txt_template"] == "weekly_digest_template.txt"
-        assert call_kwargs.kwargs["recipients"] == ["a@b.com"]
-
-    @patch("behind_bars_pulse.email.sender.EmailSender")
-    @patch("behind_bars_pulse.newsletter.weekly.run_weekly_pipeline")
-    def test_no_recipients_returns_0_without_sending(
-        self,
-        mock_pipeline: MagicMock,
-        mock_sender_cls: MagicMock,
-        pipeline_result: WeeklyPipelineResult,
-    ) -> None:
-        """cmd_weekly returns 0 and skips send when no recipients."""
-        pipeline_result.recipients = []
-        mock_pipeline.return_value = pipeline_result
-
-        mock_sender = MagicMock()
-        mock_sender_cls.return_value = mock_sender
-
-        args = argparse.Namespace(date="2026-02-10", dry_run=False)
-        result = cmd_weekly(args)
-
-        assert result == 0
-        mock_sender.send.assert_not_called()
+    @pytest.mark.parametrize("status", ["sent", "already_sent", "no_subscribers"])
+    @patch("behind_bars_pulse.newsletter.weekly.deliver_weekly")
+    def test_send_mode_uses_shared_delivery_guard(self, deliver, status):
+        deliver.return_value = status
+        assert cmd_weekly(argparse.Namespace(date="2026-02-10", dry_run=False)) == 0
+        deliver.assert_called_once_with(date(2026, 2, 10))

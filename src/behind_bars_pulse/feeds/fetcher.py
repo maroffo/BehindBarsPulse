@@ -46,11 +46,14 @@ class FeedFetcher:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def fetch_feed(self, max_articles: int | None = None) -> dict[str, Article]:
+    def fetch_feed(
+        self, max_articles: int | None = None, *, strict: bool = False
+    ) -> dict[str, Article]:
         """Fetch articles from the configured RSS feed.
 
         Args:
             max_articles: Maximum number of articles to fetch. Defaults to settings value.
+            strict: Surface upstream failures to the scheduled batch caller.
 
         Returns:
             Dictionary mapping article URLs to Article objects.
@@ -68,14 +71,19 @@ class FeedFetcher:
             modified=today_midnight,
         )
 
-        if feed.bozo:
-            log.error("feed_parse_error", error=str(feed.bozo_exception))
+        status = getattr(feed, "status", None)
+        if status == 304:
+            return {}
+        if feed.bozo or (isinstance(status, int) and status >= 400):
+            log.error("feed_parse_error", status=status)
+            if strict:
+                raise RuntimeError("RSS fetch or parse failed")
             return {}
 
         articles: dict[str, Article] = {}
 
         for entry in feed.entries[:max_articles]:
-            log.info("fetching_article", url=entry.link)
+            log.debug("fetching_article")
             content = self._fetch_article_content(entry.link)
 
             if content:
@@ -85,7 +93,7 @@ class FeedFetcher:
                     with contextlib.suppress(ValueError, TypeError):
                         published_date = date(*entry.published_parsed[:3])
 
-                log.info("article_fetched", title=entry.title, published=published_date)
+                log.debug("article_fetched", published=published_date)
                 articles[entry.link] = Article(
                     title=entry.title,
                     link=entry.link,
@@ -93,6 +101,8 @@ class FeedFetcher:
                     published_date=published_date,
                 )
 
+        if strict and feed.entries and not articles:
+            raise RuntimeError("All article downloads failed")
         return articles
 
     def _fetch_article_content(self, url: str) -> str | None:
@@ -117,5 +127,5 @@ class FeedFetcher:
             return text_content
 
         except httpx.HTTPError as e:
-            log.error("article_fetch_error", url=url, error=str(e))
+            log.error("article_fetch_error", error_type=type(e).__name__)
             return None

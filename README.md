@@ -259,6 +259,8 @@ The local `.env` uses `DB_HOST=localhost` (local PostgreSQL, not Cloud SQL). Nev
 
 ### Cloud Scheduler Jobs
 
+See the [operations guide](docs/scheduled-jobs.md) for deployment order, migration 010, monitoring, recovery and rollback. Scheduler waits for the bulletin commit or weekly delivery. For Vertex jobs, follow the returned `batch_id` through the function's `batch_result` event. Weekly retries never automatically replay a partial or uncertain SMTP delivery.
+
 | Job | Schedule | Description |
 |-----|----------|-------------|
 | `behindbars-prod-collect` | Every 30 min | Fetch RSS feed, enrich articles, save to DB |
@@ -266,7 +268,7 @@ The local `.env` uses `DB_HOST=localhost` (local PostgreSQL, not Cloud SQL). Nev
 | `behindbars-prod-generate-batch` | 10:00 daily | Batch generation pipeline |
 | `behindbars-prod-weekly` | 08:00 Sunday | Generate and send weekly digest to subscribers |
 
-Manual trigger:
+Production triggers and real emails require Max's explicit GO.
 
 ```bash
 gcloud scheduler jobs run <JOB_NAME> --project playground-maroffo --location europe-west1
@@ -289,6 +291,8 @@ Scheduler-triggered (OIDC auth, no admin_token):
 
 | Endpoint | Description |
 |----------|-------------|
+| `POST /api/collect` | Fetch RSS and submit collection batch |
+| `POST /api/generate-batch` | Submit newsletter batch |
 | `POST /api/bulletin` | Generate daily bulletin |
 | `POST /api/weekly` | Generate and send weekly digest |
 

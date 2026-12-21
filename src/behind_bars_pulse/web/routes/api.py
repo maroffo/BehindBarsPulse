@@ -1,13 +1,16 @@
 # ABOUTME: API routes for Cloud Scheduler automation.
 # ABOUTME: Endpoints for collect, generate, weekly, and health check.
 
-from datetime import date
-from typing import Any
+import json
+from collections.abc import Callable
+from datetime import UTC, date, datetime
+from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query
 from pydantic import BaseModel
 
+from behind_bars_pulse.newsletter.weekly import NoBulletinsError, deliver_weekly
 from behind_bars_pulse.web.middleware.oidc import OIDCVerified
 
 router = APIRouter(prefix="/api", tags=["api"])
@@ -15,10 +18,11 @@ log = structlog.get_logger()
 
 
 class TaskResponse(BaseModel):
-    """Response model for async tasks."""
+    """Task outcome or admin background task acknowledgement."""
 
     status: str
     message: str
+    batch_id: str | None = None
 
 
 class BatchJobResponse(BaseModel):
@@ -29,6 +33,7 @@ class BatchJobResponse(BaseModel):
     input_uri: str
     output_uri: str
     message: str
+    batch_id: str | None = None
 
 
 class BatchJobStatusResponse(BaseModel):
@@ -53,81 +58,87 @@ async def health_check():
     return HealthResponse(status="healthy")
 
 
-def _run_collect(collection_date: date) -> None:
-    """Run article collection in background.
+ScheduleTime = Annotated[datetime | None, Header(alias="X-CloudScheduler-ScheduleTime")]
 
-    Uses batch inference when GCS bucket is configured (production),
-    falls back to online collection when not (local dev).
-    """
+
+def _scheduled_date(override: date | None, scheduled: datetime | None) -> date:
+    # Preserve the UTC collection dates used on Cloud Run, even on a retry after midnight.
+    return override or (scheduled or datetime.now(UTC)).astimezone(UTC).date()
+
+
+def _scheduled_job[T: (TaskResponse, BatchJobResponse)](
+    job: str, scheduled: datetime | None, work: Callable[[], T]
+) -> T:
+    """Run inside FastAPI's worker thread. Emit only allow-listed fields for Monitoring."""
+    event = {
+        "event": "scheduled_job_result",
+        "job": job,
+        "scheduled_at": scheduled.isoformat() if scheduled else None,
+    }
+    try:
+        result = work()
+    except Exception as exc:
+        outcome = "no_bulletins" if isinstance(exc, NoBulletinsError) else "failed"
+        print(
+            json.dumps(
+                {**event, "outcome": outcome, "severity": "ERROR", "error_type": type(exc).__name__}
+            ),
+            flush=True,
+        )
+        raise HTTPException(status_code=503, detail=outcome) from None
+
+    print(
+        json.dumps(
+            {**event, "outcome": result.status, "severity": "INFO", "batch_id": result.batch_id}
+        ),
+        flush=True,
+    )
+    return result
+
+
+def _run_collect(collection_date: date) -> TaskResponse:
     from behind_bars_pulse.collector import ArticleCollector
     from behind_bars_pulse.config import get_settings
 
     settings = get_settings()
     log.info("api_collect_start", date=collection_date.isoformat(), batch=bool(settings.gcs_bucket))
-
-    try:
-        with ArticleCollector() as collector:
-            if settings.gcs_bucket:
-                result = collector.collect_batch(collection_date)
-                log.info("api_collect_batch_submitted", **result)
-            else:
-                enriched = collector.collect(collection_date)
-                log.info("api_collect_complete", articles=len(enriched))
-    except Exception:
-        log.exception("api_collect_failed")
-
-
-def _run_weekly(reference_date: date) -> None:
-    """Run weekly digest and send in background.
-
-    Delegates to run_weekly_pipeline for data loading, generation, and DB save.
-    """
-    from behind_bars_pulse.email.sender import EmailSender
-    from behind_bars_pulse.newsletter.weekly import run_weekly_pipeline
-
-    log.info("api_weekly_start", date=reference_date.isoformat())
-
-    try:
-        result = run_weekly_pipeline(reference_date)
-
-        if not result.recipients:
-            log.warning("api_weekly_no_subscribers")
-            return
-
-        sender = EmailSender()
-        sender.send(
-            result.email_context,
-            recipients=result.recipients,
-            html_template="weekly_digest_template.html",
-            txt_template="weekly_digest_template.txt",
+    with ArticleCollector() as collector:
+        if settings.gcs_bucket:
+            result = collector.collect_batch(collection_date)
+            if result["status"] == "skipped":
+                return TaskResponse(status="no_articles", message="No articles fetched")
+            log.info("api_collect_batch_submitted", batch_id=result["batch_id"])
+            return TaskResponse(
+                status="submitted", message="Batch submitted", batch_id=result["batch_id"]
+            )
+        enriched = collector.collect(collection_date)
+        log.info("api_collect_complete", articles=len(enriched))
+        return TaskResponse(
+            status="complete" if enriched else "no_articles", message="Collection finished"
         )
-        log.info("api_weekly_complete", recipient_count=len(result.recipients))
 
-    except ValueError:
-        log.warning("api_weekly_no_bulletins")
-    except Exception:
-        log.exception("api_weekly_failed")
+
+def _run_weekly(reference_date: date) -> TaskResponse:
+    log.info("api_weekly_start", date=reference_date.isoformat())
+    try:
+        outcome = deliver_weekly(reference_date)
+    except NoBulletinsError:
+        log.warning("api_weekly_no_bulletins", date=reference_date.isoformat())
+        raise
+    if outcome == "no_subscribers":
+        log.warning("api_weekly_no_subscribers")
+    else:
+        log.info("api_weekly_complete", outcome=outcome)
+    return TaskResponse(status=outcome, message=f"Weekly digest for {reference_date}")
 
 
 @router.post("/collect", response_model=TaskResponse)
-async def api_collect(
-    background_tasks: BackgroundTasks,
-    _verified: OIDCVerified,
-    collection_date: str | None = None,
+def api_collect(
+    _verified: OIDCVerified, scheduled: ScheduleTime = None, collection_date: date | None = None
 ):
-    """Trigger article collection.
-
-    This endpoint is called by Cloud Scheduler daily.
-    """
-    target_date = date.fromisoformat(collection_date) if collection_date else date.today()
-
-    log.info("api_collect_triggered", date=target_date.isoformat())
-    background_tasks.add_task(_run_collect, target_date)
-
-    return TaskResponse(
-        status="accepted",
-        message=f"Collection started for {target_date.isoformat()}",
-    )
+    """Wait for collection or Vertex submission before acknowledging Scheduler."""
+    target = _scheduled_date(collection_date, scheduled)
+    return _scheduled_job("collect", scheduled, lambda: _run_collect(target))
 
 
 def _load_articles_for_batch(end_date: date, days_back: int = 7) -> dict:
@@ -212,7 +223,7 @@ def _run_batch_job_sync(
 
     # Load previous issues (sync file I/O)
     with NewsletterGenerator() as generator:
-        previous_issues = generator.read_previous_issues()
+        previous_issues = generator.read_previous_issues(limit=7)
 
     # Load narrative context (sync)
     narrative_context = None
@@ -241,66 +252,33 @@ def _run_batch_job_sync(
         "input_uri": result.input_uri,
         "output_uri": result.output_uri,
         "article_count": len(articles),
+        "batch_id": batch_service.batch_id,
     }
 
 
 @router.post("/generate-batch", response_model=BatchJobResponse)
-async def api_generate_batch(
+def api_generate_batch(
     _verified: OIDCVerified,
-    collection_date: str | None = None,
+    scheduled: ScheduleTime = None,
+    collection_date: date | None = None,
     days_back: int = 7,
     first_issue: bool = False,
 ):
-    """Submit batch job for newsletter generation.
+    """Wait for Vertex submission. The Cloud Function reports the eventual outcome."""
+    target = _scheduled_date(collection_date, scheduled)
 
-    This endpoint submits a Vertex AI batch job for newsletter generation.
-    The job runs asynchronously and results are processed by a Cloud Function.
-
-    Args:
-        collection_date: End date for article collection (YYYY-MM-DD).
-        days_back: Number of days to look back for articles.
-        first_issue: Include introductory text for first edition.
-
-    Returns:
-        BatchJobResponse with job details for tracking.
-    """
-    import asyncio
-    from concurrent.futures import ThreadPoolExecutor
-
-    target_date = date.fromisoformat(collection_date) if collection_date else date.today()
-
-    log.info(
-        "api_generate_batch_triggered",
-        date=target_date.isoformat(),
-        days_back=days_back,
-        first_issue=first_issue,
-    )
-
-    try:
-        # Run blocking I/O in thread pool to avoid blocking event loop
-        loop = asyncio.get_running_loop()
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            result = await loop.run_in_executor(
-                executor,
-                _run_batch_job_sync,
-                target_date,
-                days_back,
-                first_issue,
-            )
-
+    def submit() -> BatchJobResponse:
+        result = _run_batch_job_sync(target, days_back, first_issue)
         return BatchJobResponse(
             status="submitted",
             job_name=result["job_name"],
+            batch_id=result["batch_id"],
             input_uri=result["input_uri"],
             output_uri=result["output_uri"],
-            message=f"Batch job submitted for {target_date.isoformat()} with {result['article_count']} articles",
+            message=f"Batch job submitted for {target} with {result['article_count']} articles",
         )
 
-    except Exception as e:
-        log.exception("api_generate_batch_failed")
-        from fastapi import HTTPException
-
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    return _scheduled_job("generate-batch", scheduled, submit)
 
 
 @router.get("/batch-job/{job_name:path}", response_model=BatchJobStatusResponse)
@@ -627,28 +605,16 @@ async def api_regenerate(
 
 
 @router.post("/weekly", response_model=TaskResponse)
-async def api_weekly(
-    background_tasks: BackgroundTasks,
-    _verified: OIDCVerified,
-    reference_date: str | None = None,
+def api_weekly(
+    _verified: OIDCVerified, scheduled: ScheduleTime = None, reference_date: date | None = None
 ):
-    """Trigger weekly digest generation and send to subscribers.
-
-    This endpoint is called by Cloud Scheduler on Sundays.
-    """
-    target_date = date.fromisoformat(reference_date) if reference_date else date.today()
-
-    log.info("api_weekly_triggered", date=target_date.isoformat())
-    background_tasks.add_task(_run_weekly, target_date)
-
-    return TaskResponse(
-        status="accepted",
-        message=f"Weekly digest started for {target_date.isoformat()}",
-    )
+    """Acknowledge after SMTP completion or a verified duplicate."""
+    target = _scheduled_date(reference_date, scheduled)
+    return _scheduled_job("weekly", scheduled, lambda: _run_weekly(target))
 
 
-def _run_bulletin(issue_date: date) -> None:
-    """Generate and save a bulletin in background."""
+def _run_bulletin(issue_date: date) -> TaskResponse:
+    """Generate and atomically replace a daily bulletin."""
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
 
@@ -661,19 +627,14 @@ def _run_bulletin(issue_date: date) -> None:
     settings = get_settings()
     log.info("api_bulletin_start", date=issue_date.isoformat())
 
+    generator = BulletinGenerator(settings)
+    bulletin = generator.generate(issue_date)
+    if not bulletin:
+        log.warning("api_bulletin_no_articles", date=issue_date.isoformat())
+        return TaskResponse(status="no_articles", message="No articles for bulletin")
+
+    engine = create_engine(make_sync_url(settings.database_url))
     try:
-        # Generate bulletin
-        generator = BulletinGenerator(settings)
-        bulletin = generator.generate(issue_date)
-
-        if not bulletin:
-            log.warning("api_bulletin_no_articles", date=issue_date.isoformat())
-            return
-
-        # Save to database
-        sync_url = make_sync_url(settings.database_url)
-        engine = create_engine(sync_url)
-
         with Session(engine) as session:
             # Delete existing bulletin for this date
             existing = (
@@ -686,7 +647,7 @@ def _run_bulletin(issue_date: date) -> None:
                     EditorialCommentORM.source_id == existing.id,
                 ).delete()
                 session.delete(existing)
-                session.commit()
+                session.flush()
 
             # Sanitize NUL characters (PostgreSQL doesn't accept them)
             def sanitize_str(s: str | None) -> str | None:
@@ -724,7 +685,7 @@ def _run_bulletin(issue_date: date) -> None:
                 if embedding:
                     db_bulletin.embedding = embedding
             except Exception as e:
-                log.warning("bulletin_embedding_failed", error=str(e))
+                log.warning("bulletin_embedding_failed", error_type=type(e).__name__)
 
             session.add(db_bulletin)
             session.flush()
@@ -746,44 +707,30 @@ def _run_bulletin(issue_date: date) -> None:
                     if embedding:
                         db_comment.embedding = embedding
                 except Exception as e:
-                    log.warning("comment_embedding_failed", error=str(e))
+                    log.warning("comment_embedding_failed", error_type=type(e).__name__)
 
                 session.add(db_comment)
 
+            bulletin_id = db_bulletin.id
             session.commit()
-            log.info("api_bulletin_complete", date=issue_date.isoformat(), id=db_bulletin.id)
+            log.info("api_bulletin_complete", date=issue_date.isoformat(), id=bulletin_id)
 
+        return TaskResponse(status="complete", message=f"Bulletin saved for {issue_date}")
+    finally:
         engine.dispose()
-
-    except Exception:
-        log.exception("api_bulletin_failed")
 
 
 @router.post("/bulletin", response_model=TaskResponse)
-async def api_bulletin(
-    background_tasks: BackgroundTasks,
-    _verified: OIDCVerified,
-    issue_date: str | None = None,
+def api_bulletin(
+    _verified: OIDCVerified, scheduled: ScheduleTime = None, issue_date: date | None = None
 ):
-    """Trigger daily bulletin generation.
-
-    This endpoint is called by Cloud Scheduler daily at 8:00.
-    Analyzes articles from the previous day and generates an editorial bulletin.
-    """
-    target_date = date.fromisoformat(issue_date) if issue_date else date.today()
-
-    log.info("api_bulletin_triggered", date=target_date.isoformat())
-    background_tasks.add_task(_run_bulletin, target_date)
-
-    return TaskResponse(
-        status="accepted",
-        message=f"Bulletin generation started for {target_date.isoformat()}",
-    )
+    """Wait for the database commit before acknowledging Scheduler."""
+    target = _scheduled_date(issue_date, scheduled)
+    return _scheduled_job("bulletin", scheduled, lambda: _run_bulletin(target))
 
 
 @router.post("/bulletin-admin", response_model=TaskResponse)
-async def api_bulletin_admin(
-    background_tasks: BackgroundTasks,
+def api_bulletin_admin(
     admin_token: str | None = None,
     issue_date: str | None = None,
 ):
@@ -802,12 +749,11 @@ async def api_bulletin_admin(
     target_date = date.fromisoformat(issue_date) if issue_date else date.today()
 
     log.info("api_bulletin_admin_triggered", date=target_date.isoformat())
-    background_tasks.add_task(_run_bulletin, target_date)
-
-    return TaskResponse(
-        status="accepted",
-        message=f"Bulletin generation started for {target_date.isoformat()}",
-    )
+    try:
+        return _run_bulletin(target_date)
+    except Exception as exc:
+        log.error("api_bulletin_failed", error_type=type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Bulletin failed") from None
 
 
 def _run_regenerate_embeddings() -> None:
@@ -1043,7 +989,9 @@ async def normalize_facilities(
 
             # Analyze and normalize facility_snapshots
             snaps_result = await session.execute(
-                text("SELECT id, facility, snapshot_date, source_url FROM facility_snapshots WHERE facility IS NOT NULL")
+                text(
+                    "SELECT id, facility, snapshot_date, source_url FROM facility_snapshots WHERE facility IS NOT NULL"
+                )
             )
             snapshots = snaps_result.fetchall()
 
@@ -1064,7 +1012,7 @@ async def normalize_facilities(
                 before_counts[facility] += 1
                 normalized = normalize_facility_name(facility) or facility
                 after_counts[normalized] += 1
-                
+
                 if facility != normalized:
                     key = (normalized, str(snap_date), source_url)
                     if key in existing_snapshots:

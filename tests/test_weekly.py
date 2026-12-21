@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import SecretStr
 
+from behind_bars_pulse.ai.service import AIService
 from behind_bars_pulse.config import Settings
 from behind_bars_pulse.narrative.models import (
     FollowUp,
@@ -16,6 +17,7 @@ from behind_bars_pulse.narrative.models import (
     StoryThread,
 )
 from behind_bars_pulse.newsletter.weekly import (
+    NoBulletinsError,
     WeeklyDigestContent,
     WeeklyDigestGenerator,
     _build_article_list,
@@ -251,19 +253,20 @@ class TestWeeklyDigestGenerator:
         assert prompt_data["narrative_context"]["top_stories"][0]["topic"] == "Decreto Carceri"
 
     @patch("behind_bars_pulse.newsletter.weekly.NarrativeStorage")
-    @patch("behind_bars_pulse.newsletter.weekly.AIService")
+    @pytest.mark.parametrize("fenced", [False, True])
+    @patch.object(AIService, "_generate")
     def test_generate_creates_digest(
         self,
-        mock_ai_class: MagicMock,
+        generate: MagicMock,
         mock_storage_class: MagicMock,
+        fenced: bool,
         weekly_settings: Settings,
         sample_bulletins: list,
         sample_narrative_context: NarrativeContext,
     ) -> None:
         """generate creates weekly digest content from bulletins."""
         # Setup mock AI (article_refs [0, 2] reference first and third articles)
-        mock_ai = MagicMock()
-        mock_ai._generate.return_value = """{
+        response = """{
             "weekly_title": "Weekly Test Title",
             "weekly_subtitle": "Weekly Subtitle",
             "narrative_arcs": [
@@ -272,7 +275,7 @@ class TestWeeklyDigestGenerator:
             "weekly_reflection": "Weekly reflection text.",
             "upcoming_events": []
         }"""
-        mock_ai_class.return_value = mock_ai
+        generate.return_value = f"```json\n{response}\n```" if fenced else response
 
         # Setup mock storage
         mock_storage = MagicMock()
@@ -285,6 +288,7 @@ class TestWeeklyDigestGenerator:
             reference_date=date(2026, 2, 8),
         )
 
+        assert "narrative_arcs" in generate.call_args.kwargs["response_schema"]["required"]
         assert content.weekly_title == "Weekly Test Title"
         assert len(content.narrative_arcs) == 1
         # article_refs should be resolved to full article objects
@@ -302,7 +306,7 @@ class TestWeeklyDigestGenerator:
         with patch("behind_bars_pulse.newsletter.weekly.NarrativeStorage"):
             generator = WeeklyDigestGenerator(weekly_settings)
 
-            with pytest.raises(ValueError, match="No bulletins found"):
+            with pytest.raises(NoBulletinsError, match="No bulletins found"):
                 generator.generate(bulletins=[], reference_date=date(2026, 2, 8))
 
     def test_build_context(
@@ -556,3 +560,35 @@ class TestResolveArticleRefs:
         assert result[0]["arc_title"] == "Arc"
         assert result[0]["outlook"] == "Next week"
         assert result[0]["key_developments"] == ["Dev 1"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "",
+        '{"weekly_title":"private-content',
+        '{"weekly_title":"private-content"}',
+        "[]",
+        '{"weekly_title":"X","weekly_subtitle":"Y","weekly_reflection":"R","narrative_arcs":[],"upcoming_events":[]}',
+        '{"weekly_title":"X","weekly_subtitle":"Y","weekly_reflection":"R","narrative_arcs":[{"arc_title":"A","summary":"S","article_refs":[999]}],"upcoming_events":[]}',
+    ],
+)
+def test_bad_response_is_not_an_empty_week(weekly_settings, sample_bulletins, response, capsys):
+    generator = WeeklyDigestGenerator(weekly_settings)
+    with (
+        patch.object(generator.ai_service, "_generate", return_value=response),
+        patch.object(generator.storage, "load_context", return_value=NarrativeContext()),
+        pytest.raises(ValueError) as error,
+    ):
+        generator.generate(sample_bulletins)
+    assert not isinstance(error.value, NoBulletinsError)
+    output = capsys.readouterr().out
+    assert "private-content" not in output
+    assert "weekly_response_invalid" in output
+
+
+def test_repair_trailing_commas_preserves_quoted_text(weekly_settings):
+    service = AIService(weekly_settings)
+    assert service._parse_json_response('{"values":["text, } and ,]",],}') == {
+        "values": ["text, } and ,]"]
+    }

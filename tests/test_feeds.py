@@ -4,6 +4,7 @@
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 
 from behind_bars_pulse.config import Settings
 from behind_bars_pulse.feeds.fetcher import FeedFetcher
@@ -98,3 +99,19 @@ class TestArticleModel:
         assert article.title == "Test Title"
         assert article.link == "https://example.com/test"
         assert article.content == "Test content"
+
+
+@patch("behind_bars_pulse.feeds.fetcher.feedparser.parse")
+def test_scheduled_collection_distinguishes_failure_from_unchanged(mock_parse, mock_settings):
+    with FeedFetcher(mock_settings) as fetcher:
+        mock_parse.return_value = MagicMock(bozo=False, status=304)
+        assert fetcher.fetch_feed(strict=True) == {}
+        mock_parse.return_value = MagicMock(bozo=True, status=502)
+        with pytest.raises(RuntimeError, match="RSS"):
+            fetcher.fetch_feed(strict=True)
+        mock_parse.return_value = MagicMock(bozo=False, status=200, entries=[MagicMock()])
+        with (
+            patch.object(fetcher, "_fetch_article_content", return_value=None),
+            pytest.raises(RuntimeError, match="downloads"),
+        ):
+            fetcher.fetch_feed(strict=True)
