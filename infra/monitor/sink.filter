@@ -1,0 +1,9 @@
+resource.labels.location="europe-west1" AND (
+  (resource.type="cloud_scheduler_job"
+   AND resource.labels.job_id=("behindbars-prod-collect" OR "behindbars-prod-generate-batch" OR "behindbars-prod-weekly" OR "bulletin-daily")
+   AND jsonPayload."@type"=("type.googleapis.com/google.cloud.scheduler.logging.AttemptStarted" OR "type.googleapis.com/google.cloud.scheduler.logging.AttemptFinished"))
+  OR
+  (resource.type="cloud_run_revision"
+   AND ((resource.labels.service_name="behindbars-prod" AND jsonPayload.event="scheduled_job_result")
+     OR (resource.labels.service_name="behindbars-prod-process-batch" AND jsonPayload.event="batch_result")))
+)
