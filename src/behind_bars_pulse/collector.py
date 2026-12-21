@@ -562,7 +562,7 @@ class ArticleCollector:
         log.info("starting_batch_collection", date=collection_date.isoformat())
 
         # Fetch raw articles from RSS
-        articles = self.feed_fetcher.fetch_feed()
+        articles = self.feed_fetcher.fetch_feed(strict=True)
         log.info("articles_fetched", count=len(articles))
 
         if not articles:
@@ -627,6 +627,7 @@ class ArticleCollector:
 
         return {
             "status": "submitted",
+            "batch_id": batch_service.batch_id,
             "job_name": result.job_name,
             "input_uri": result.input_uri,
             "output_uri": result.output_uri,

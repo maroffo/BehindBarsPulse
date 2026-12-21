@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     ai_temperature: float = 1.0
     ai_top_p: float = 0.95
     ai_max_output_tokens: int = 8192
+    newsletter_batch_max_output_tokens: int = 32768
 
     # Feeds
     feed_url: str = "https://ristretti.org/index.php?format=feed&type=rss"

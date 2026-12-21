@@ -237,8 +237,8 @@ def download_batch_results(bucket_name: str, blob_name: str) -> list[dict]:
 def is_collector_batch(blob_name: str) -> bool:
     """Check if this batch output is from a collector job.
 
-    Collector batches live under batch_jobs/collect/{date}/output/
-    Newsletter batches live under batch_jobs/{date}/output/
+    Collector batches live under batch_jobs/collect/{date}/{batch_id}/output/
+    Newsletter batches live under batch_jobs/{date}/{batch_id}/output/
     """
     return "/collect/" in blob_name
 
@@ -249,11 +249,19 @@ def extract_text_from_result(result: dict) -> str | None:
     candidates = response.get("candidates", [])
     if not candidates:
         return None
+    reason = candidates[0].get("finishReason")
+    if reason and reason != "STOP":
+        print(
+            json.dumps(
+                {"event": "batch_incomplete_generation", "max_tokens": reason == "MAX_TOKENS"}
+            )
+        )
+        return None
     content = candidates[0].get("content", {})
     parts = content.get("parts", [])
     if not parts:
         return None
-    text = parts[0].get("text", "")
+    text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
     return text if text else None
 
 
@@ -278,14 +286,14 @@ def parse_batch_results(results: list[dict]) -> tuple[dict | None, list[dict] | 
 
             if custom_id.startswith("newsletter_content"):
                 newsletter_content = parsed
-                print(f"Parsed newsletter content: {parsed.get('title', '')[:50]}")
+                print("Parsed newsletter content")
 
             elif custom_id.startswith("press_review"):
                 press_review = parsed
                 print(f"Parsed press review: {len(parsed)} categories")
 
         except (json.JSONDecodeError, TypeError) as e:
-            print(f"Parse error for {custom_id}: {e}")
+            print(f"Parse error: {type(e).__name__}")
 
     return newsletter_content, press_review
 
@@ -301,6 +309,7 @@ def parse_collector_batch_results(results: list[dict]) -> dict:
     """
     parsed = {
         "enrichments": {},
+        "invalid": False,
         "stories": {"updated_stories": [], "new_stories": []},
         "entities": {"updated_characters": [], "new_characters": []},
         "followups": {"followups": []},
@@ -312,19 +321,21 @@ def parse_collector_batch_results(results: list[dict]) -> dict:
         custom_id = result.get("custom_id", "")
         text = extract_text_from_result(result)
         if not text:
-            print(f"Empty response for collector batch: {custom_id}")
+            parsed["invalid"] = True
             continue
 
         try:
             data = json.loads(text)
 
+            if custom_id.startswith("enrich_article_") and isinstance(data, list) and data:
+                data = data[0]
+            if not isinstance(data, dict):
+                parsed["invalid"] = True
+                continue
+
             if custom_id.startswith("enrich_article_"):
                 url_hash = custom_id[len("enrich_article_") :]
-                if isinstance(data, list) and data:
-                    parsed["enrichments"][url_hash] = data[0]
-                else:
-                    parsed["enrichments"][url_hash] = data
-                print(f"Parsed enrichment for {url_hash}")
+                parsed["enrichments"][url_hash] = data
 
             elif custom_id.startswith("extract_stories_"):
                 parsed["stories"] = data
@@ -352,25 +363,25 @@ def parse_collector_batch_results(results: list[dict]) -> dict:
                 parsed["capacity"] = data
                 print(f"Parsed capacity: {len(data.get('snapshots', []))}")
 
-        except (json.JSONDecodeError, TypeError) as e:
-            print(f"Parse error for collector {custom_id}: {e}")
+        except (json.JSONDecodeError, TypeError):
+            parsed["invalid"] = True
 
     return parsed
 
 
-def download_raw_articles(bucket_name: str, collection_date: date) -> dict:
+def download_raw_articles(bucket_name: str, batch_prefix: str) -> dict:
     """Download raw articles JSON from GCS.
 
     Args:
         bucket_name: GCS bucket name.
-        collection_date: Date of collection.
+        batch_prefix: Input directory belonging to this output.
 
     Returns:
         Dictionary of URL -> article data dict.
     """
     client = _get_storage_client()
     bucket = client.bucket(bucket_name)
-    blob_path = f"batch_jobs/collect/{collection_date.isoformat()}/raw_articles.json"
+    blob_path = f"{batch_prefix}/raw_articles.json"
     blob = bucket.blob(blob_path)
 
     if not blob.exists():
@@ -473,7 +484,7 @@ def update_narrative_context(
             for url in update.get("article_urls", []):
                 if url not in story.get("related_articles", []):
                     story.setdefault("related_articles", []).append(url)
-            print(f"Updated story: {story.get('topic', '')}")
+            print("Updated story")
 
     # Add new stories
     for new_story in stories_result.get("new_stories", []):
@@ -491,7 +502,7 @@ def update_narrative_context(
             "weekly_highlight": False,
         }
         context.setdefault("ongoing_storylines", []).append(story)
-        print(f"New story: {story['topic']}")
+        print("New story")
 
     # Update existing characters
     char_map = {c["name"].lower(): c for c in context.get("key_characters", [])}
@@ -508,7 +519,7 @@ def update_narrative_context(
                         "source_url": pos.get("source_url"),
                     }
                 )
-                print(f"Updated character: {char.get('name', '')}")
+                print("Updated character")
 
     # Add new characters
     for new_char in entities_result.get("new_characters", []):
@@ -529,7 +540,7 @@ def update_narrative_context(
             "positions": positions,
         }
         context.setdefault("key_characters", []).append(char)
-        print(f"New character: {char['name']}")
+        print("New character")
 
     # Add follow-ups
     for fu_data in followups_result.get("followups", []):
@@ -537,7 +548,7 @@ def update_narrative_context(
         try:
             date.fromisoformat(expected_date)
         except (ValueError, TypeError):
-            print(f"Invalid followup date: {expected_date}")
+            print("Invalid followup date")
             continue
 
         followup = {
@@ -549,14 +560,14 @@ def update_narrative_context(
             "resolved": False,
         }
         context.setdefault("pending_followups", []).append(followup)
-        print(f"New followup: {followup['event']}")
+        print("New followup")
 
     # Archive old stories (>90 days without update)
     cutoff = (collection_date - timedelta(days=90)).isoformat()
     for story in context.get("ongoing_storylines", []):
         if story.get("status") == "active" and story.get("last_update", "") < cutoff:
             story["status"] = "dormant"
-            print(f"Archived dormant story: {story.get('topic', '')}")
+            print("Archived dormant story")
 
     return context
 
@@ -575,7 +586,7 @@ def generate_article_embeddings(texts: list[str]) -> list[list[float] | None]:
         results = model.get_embeddings(inputs, output_dimensionality=768)
         return [r.values for r in results]
     except Exception as e:
-        print(f"Batch embedding generation failed: {e}")
+        print(f"Batch embedding generation failed: {type(e).__name__}")
         return [None] * len(texts)
 
 
@@ -854,7 +865,7 @@ def save_capacity_snapshots_to_db(
     return saved
 
 
-def process_collector_results(bucket_name: str, blob_name: str, collection_date: date) -> None:
+def process_collector_results(bucket_name: str, blob_name: str, collection_date: date) -> str:
     """Process collector batch results: enrich articles, update narrative, save events.
 
     Args:
@@ -865,17 +876,18 @@ def process_collector_results(bucket_name: str, blob_name: str, collection_date:
     # Download batch results
     results = download_batch_results(bucket_name, blob_name)
     if not results:
-        print("No collector batch results found")
-        return
+        return "invalid_output"
 
     # Parse results
     parsed = parse_collector_batch_results(results)
 
     # Download raw articles from GCS
-    raw_articles = download_raw_articles(bucket_name, collection_date)
+    raw_articles = download_raw_articles(bucket_name, blob_name.split("/output/", 1)[0])
     if not raw_articles:
-        print("No raw articles found, cannot proceed")
-        return
+        return "invalid_output"
+
+    if not parsed["enrichments"]:
+        return "invalid_output"
 
     # Save enriched articles to DB
     session = get_db_session()
@@ -898,7 +910,7 @@ def process_collector_results(bucket_name: str, blob_name: str, collection_date:
         print(f"Database changes committed for {collection_date}")
 
     except Exception as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {type(e).__name__}")
         session.rollback()
         raise
     finally:
@@ -949,7 +961,9 @@ def process_collector_results(bucket_name: str, blob_name: str, collection_date:
         )
         print(f"Saved enriched articles to GCS: {blob_path}")
 
-    print(f"Successfully processed collector batch for {collection_date}")
+    if len(enriched_articles) != len(raw_articles) or parsed["invalid"]:
+        return "partial"
+    return "complete"
 
 
 def render_newsletter_html(
@@ -1093,44 +1107,61 @@ def process_batch_results(cloud_event: CloudEvent):
     Triggered by GCS Object Finalize when batch output file is created.
     Routes to newsletter or collector processing based on path.
     """
-    print(f"Received event: {cloud_event.data}")
-
-    # Extract GCS object info from event
-    event_data = cloud_event.data
-    bucket_name = event_data.get("bucket", "")
-    blob_name = event_data.get("name", "")
-
-    print(f"Processing: gs://{bucket_name}/{blob_name}")
-
-    # Only process .jsonl files in batch output directories
+    bucket_name = cloud_event.data.get("bucket", "")
+    blob_name = cloud_event.data.get("name", "")
     if not blob_name.endswith(".jsonl") or "/output/" not in blob_name:
-        print(f"Skipping non-output file: {blob_name}")
         return
 
-    # Extract date from path
-    issue_date = extract_issue_date_from_path(blob_name)
-    print(f"Date: {issue_date}")
+    # Accept both legacy prefixes and isolated per-submission paths during rollout.
+    prefix = blob_name.split("/output/", 1)[0]
+    suffix = prefix.rsplit("/", 1)[-1]
+    collector = is_collector_batch(blob_name)
+    event = {
+        "event": "batch_result",
+        "job": "collect" if collector else "generate-batch",
+        "batch_id": suffix if re.fullmatch(r"[a-f0-9]{32}", suffix) else None,
+    }
+    try:
+        process = process_collector_results if collector else process_newsletter_results
+        outcome = process(bucket_name, blob_name, extract_issue_date_from_path(blob_name))
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    **event,
+                    "outcome": "failed",
+                    "error_type": type(exc).__name__,
+                    "severity": "ERROR",
+                }
+            ),
+            flush=True,
+        )
+        # Preserve Eventarc retries without logging SQL parameters or model output.
+        raise RuntimeError("Batch processing failed") from None
 
-    # Route to appropriate handler
-    if is_collector_batch(blob_name):
-        print(f"Processing COLLECTOR batch for {issue_date}")
-        process_collector_results(bucket_name, blob_name, issue_date)
-        return
+    # Replaying an immutable malformed object cannot repair it.
+    severity = "INFO" if outcome == "complete" else "ERROR"
+    print(json.dumps({**event, "outcome": outcome, "severity": severity}), flush=True)
 
-    # Newsletter batch processing (existing logic)
-    print(f"Processing NEWSLETTER batch for {issue_date}")
 
+def process_newsletter_results(bucket_name: str, blob_name: str, issue_date: date) -> str:
     # Download and parse results
     results = download_batch_results(bucket_name, blob_name)
     if not results:
-        print("No results found")
-        return
+        return "invalid_output"
 
     newsletter_content, press_review = parse_batch_results(results)
 
-    if not newsletter_content:
-        print("No newsletter content found in results")
-        return
+    if (
+        not isinstance(newsletter_content, dict)
+        or not isinstance(press_review, list)
+        or not press_review
+        or not all(
+            isinstance(newsletter_content.get(key), str) and newsletter_content[key].strip()
+            for key in ("title", "subtitle", "opening", "closing")
+        )
+    ):
+        return "invalid_output"
 
     # Render HTML and TXT
     html_content = render_newsletter_html(newsletter_content, press_review, issue_date)
@@ -1170,17 +1201,18 @@ def process_batch_results(cloud_event: CloudEvent):
             html_content=html_content,
             txt_content=txt_content,
             press_review=press_review,
+            created_at=datetime.now(UTC),
         )
         session.add(newsletter)
         session.commit()
         print(f"Saved newsletter to database: {issue_date}")
 
     except Exception as e:
-        print(f"Database error: {e}")
+        print(f"Database error: {type(e).__name__}")
         session.rollback()
         raise
 
     finally:
         session.close()
 
-    print(f"Successfully processed batch job for {issue_date}")
+    return "complete"

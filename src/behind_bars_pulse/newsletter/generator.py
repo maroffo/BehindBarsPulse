@@ -110,7 +110,7 @@ class NewsletterGenerator:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def read_previous_issues(self) -> list[str]:
+    def read_previous_issues(self, limit: int | None = None) -> list[str]:
         """Read previous newsletter issues for context.
 
         Tries local filesystem first, falls back to GCS if configured.
@@ -123,7 +123,8 @@ class NewsletterGenerator:
 
         # Try local filesystem first
         if issues_dir.exists():
-            for file_path in sorted(issues_dir.glob("*.txt")):
+            files = sorted(issues_dir.glob("*.txt"))
+            for file_path in files[-limit:] if limit else files:
                 log.debug("reading_previous_issue", file=file_path.name)
                 issues.append(file_path.read_text(encoding="utf-8"))
 
@@ -136,7 +137,7 @@ class NewsletterGenerator:
                 if storage.is_enabled:
                     gcs_files = storage.list_files("previous_issues/")
                     txt_files = sorted([f for f in gcs_files if f.endswith(".txt")])
-                    for gcs_path in txt_files:
+                    for gcs_path in txt_files[-limit:] if limit else txt_files:
                         content = storage.download_content(gcs_path)
                         if content:
                             log.debug("reading_previous_issue_from_gcs", file=gcs_path)

@@ -114,6 +114,8 @@ class BatchInferenceService:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self._storage_client: storage.Client | None = None
+        # A service is scoped to one submission. Keep same-day runs isolated in GCS.
+        self.batch_id = uuid.uuid4().hex
 
     @property
     def storage_client(self) -> storage.Client:
@@ -146,6 +148,13 @@ class BatchInferenceService:
             "maxOutputTokens": self.settings.ai_max_output_tokens,
             "responseMimeType": "application/json",
         }
+
+        # Long daily responses share the output budget with thinking tokens.
+        if request.prompt_type in (
+            BatchPromptType.NEWSLETTER_CONTENT,
+            BatchPromptType.PRESS_REVIEW,
+        ):
+            generation_config["maxOutputTokens"] = self.settings.newsletter_batch_max_output_tokens
 
         if request.response_schema:
             generation_config["responseSchema"] = request.response_schema
@@ -192,6 +201,7 @@ class BatchInferenceService:
                 prompt_type=BatchPromptType.NEWSLETTER_CONTENT,
                 prompt=content_prompt,
                 system_prompt=system_prompt,
+                response_schema=NewsletterContent.model_json_schema(),
             )
         )
 
@@ -320,7 +330,7 @@ class BatchInferenceService:
         jsonl_content = "\n".join(lines)
 
         # Upload to GCS
-        blob_path = f"batch_jobs/{issue_date.isoformat()}/input.jsonl"
+        blob_path = f"batch_jobs/{issue_date.isoformat()}/{self.batch_id}/input.jsonl"
         bucket = self.storage_client.bucket(self.bucket_name)
         blob = bucket.blob(blob_path)
         blob.upload_from_string(jsonl_content, content_type="application/jsonl")
@@ -357,7 +367,9 @@ class BatchInferenceService:
         model = model or self.settings.gemini_model
 
         # Prepare output URI
-        output_uri = f"gs://{self.bucket_name}/batch_jobs/{issue_date.isoformat()}/output"
+        output_uri = (
+            f"gs://{self.bucket_name}/batch_jobs/{issue_date.isoformat()}/{self.batch_id}/output"
+        )
 
         # Create client (uses Application Default Credentials)
         if not self.settings.google_project_id:
@@ -393,6 +405,7 @@ class BatchInferenceService:
         log.info(
             "batch_job_submitted",
             job_name=result.job_name,
+            batch_id=self.batch_id,
             status=result.status,
         )
 
@@ -698,7 +711,9 @@ class BatchInferenceService:
         articles_data = {url: article.model_dump(mode="json") for url, article in articles.items()}
         raw_json = json.dumps(articles_data, indent=2, ensure_ascii=False)
 
-        blob_path = f"batch_jobs/collect/{collection_date.isoformat()}/raw_articles.json"
+        blob_path = (
+            f"batch_jobs/collect/{collection_date.isoformat()}/{self.batch_id}/raw_articles.json"
+        )
         bucket = self.storage_client.bucket(self.bucket_name)
         blob = bucket.blob(blob_path)
         blob.upload_from_string(raw_json, content_type="application/json")
@@ -719,7 +734,7 @@ class BatchInferenceService:
         """Upload collector batch input JSONL to GCS.
 
         Uses a separate path from newsletter batches:
-        batch_jobs/collect/{date}/input.jsonl
+        batch_jobs/collect/{date}/{batch_id}/input.jsonl
 
         Args:
             requests: List of BatchRequest objects.
@@ -735,7 +750,7 @@ class BatchInferenceService:
 
         jsonl_content = "\n".join(lines)
 
-        blob_path = f"batch_jobs/collect/{collection_date.isoformat()}/input.jsonl"
+        blob_path = f"batch_jobs/collect/{collection_date.isoformat()}/{self.batch_id}/input.jsonl"
         bucket = self.storage_client.bucket(self.bucket_name)
         blob = bucket.blob(blob_path)
         blob.upload_from_string(jsonl_content, content_type="application/jsonl")
@@ -770,9 +785,7 @@ class BatchInferenceService:
 
         model = model or self.settings.gemini_model
 
-        output_uri = (
-            f"gs://{self.bucket_name}/batch_jobs/collect/{collection_date.isoformat()}/output"
-        )
+        output_uri = f"gs://{self.bucket_name}/batch_jobs/collect/{collection_date.isoformat()}/{self.batch_id}/output"
 
         if not self.settings.google_project_id:
             raise ValueError("google_project_id setting is required for Vertex AI Batch")
@@ -806,6 +819,7 @@ class BatchInferenceService:
         log.info(
             "collector_batch_job_submitted",
             job_name=result.job_name,
+            batch_id=self.batch_id,
             status=result.status,
         )
 
