@@ -1,0 +1,1 @@
+metric.type="logging.googleapis.com/log_entry_count" AND resource.type="cloud_scheduler_job" AND metric.label.severity="ERROR" AND (resource.labels.location!="europe-west1" OR resource.labels.job_id!=one_of("behindbars-prod-collect","behindbars-prod-weekly","bulletin-daily","behindbars-prod-generate-batch","behindbars-prod-watchdog"))
