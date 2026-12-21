@@ -1,6 +1,6 @@
 # Affidabilità dei job BehindBars
 
-Questa modifica è pronta per la revisione. La policy esterna e l'infrastruttura live restano invariate. Progetto `playground-maroffo`, regione `europe-west1`, servizio `behindbars-prod`. Orari dei log in UTC, calendario Scheduler in Europe/Rome.
+Per la configurazione effettiva del monitor, le differenze rispetto alla proposta e le procedure di verifica vedere la [guida operativa](../infra/monitor/README.md). Progetto `playground-maroffo`, regione `europe-west1`, servizio `behindbars-prod`. Orari dei log in UTC, calendario Scheduler in Europe/Rome.
 
 ## Diagnosi del 21 dicembre 2026
 
@@ -35,13 +35,13 @@ API e CLI condividono `deliver_weekly`. La migrazione additiva 010 usa l'unicit�
 
 SMTP non consente una transazione atomica con PostgreSQL. Anche la perdita della conferma finale o un errore dopo il primo destinatario richiedono riconciliazione. Attendere la fine di eventuali richieste ancora attive, controllare stato e orari della settimana e riscontri SES autorizzati. Se la copertura è incerta, mantenere il blocco e aprire un incidente. Mai eliminare la riga per sbloccare un retry. Richiedere GO specifico per qualsiasi correzione dello stato o recupero limitato alle consegne certamente mancanti. Non rilanciare il 20 dicembre.
 
-## Modifica da consegnare al gestore degli allarmi
+## Diagnosi della policy condivisa e progetto iniziale
 
 La policy `cadenza scheduler failures`, ID `10186028446846498859`, non è definita qui. La creazione dell'11 giugno 2026 risulta via curl nell'audit log, senza informazioni sufficienti per attribuire il codice a un altro repository. È una policy condivisa su tutti i job del progetto. Non importarla nello stato Terraform di BehindBars.
 
 La condizione attuale conta i punti della serie ERROR con `ALIGN_COUNT` su 300 s, soglia maggiore di zero, durata zero. Un retry INFO non azzera quella serie. In assenza di nuovi dati [la chiusura predefinita è dopo sette giorni](https://docs.cloud.google.com/monitoring/alerts/concepts-indepth). Questo spiega la durata compatibile del 13–20 e il permanere di collect con errori ricorrenti. Non si dispone della cronologia interna di chiusura dei due incidenti.
 
-### Configurazione proposta, da attivare solo con GO
+### Proposta iniziale di configurazione
 
 1. Conservare il conteggio dei singoli errori come diagnostica e tasso di recupero. Predisporre un controllo indipendente ogni 5 minuti che confronti il calendario con i tentativi e gli esiti applicativi. [La consegna Scheduler può ripetersi](https://docs.cloud.google.com/scheduler/docs/overview). Usare coppie job e istante previsto in UTC, generate dal calendario Europe/Rome tenendo conto dell'ora legale. Includere anche gli slot senza alcun log. Escludere solo manutenzioni esplicite a scadenza.
 2. Leggere `cloud_scheduler_job` nella regione indicata, filtrando esattamente i quattro ID sotto. Usare `jsonPayload."@type"` di tipo `AttemptStarted` e `AttemptFinished` e deduplicare per `insertId`. Aggregare i retry della stessa esecuzione, non solo i messaggi ERROR. Il 13 il campo `scheduledTime` del secondo Start differisce dal primo e i Finish possono arrivare fuori ordine. Per i risultati applicativi usare `jsonPayload.scheduled_at` dall'header Scheduler, mai l'ora di ingestione. Escludere invocazioni manuali prive di header. Normalizzare gli istanti rispetto allo slot e distinguere i tentativi pendenti da un nuovo slot. In caso di correlazione ambigua segnalare telemetria incompleta alla scadenza, senza attribuire un successo allo slot vicino.
@@ -97,4 +97,4 @@ In caso di aumento dei 5xx, blocco delle consegne o risultati incoerenti, sospen
 
 Restano invariati 1 vCPU, 1 GiB, scale-to-zero, massimo tre istanze, CPU su richiesta e frequenza dei job. Il tempo attivo aggiuntivo è fatturabile. Esempio a [prezzi Cloud Run a richiesta](https://cloud.google.com/run/pricing) di 0,000024 USD/vCPU-s e 0,0000025 USD/GiB-s, 60 secondi attivi extra per 48 raccolte al giorno per 30 giorni costerebbero circa 2,29 USD prima di franchigie, sconti e sovrapposizioni. Non è una misura dei consumi effettivi.
 
-Il nuovo tetto giornaliero consente fino a 49.152 token aggiuntivi fra i due output per esecuzione. A [4,50 USD per milione di token di output Gemini 3.5 Flash Batch globale](https://cloud.google.com/model-garden/pricing) sono circa 6,64 USD in 30 esecuzioni a pieno incremento. Lo storico ridotto può abbassare il costo di input. Tenere conto di retry, concorrenza dei dossier, storage GCS dei prefissi separati, log, monitor indipendente e metriche. Verificare prezzi regionali e consumi prima del GO. Nessuna nuova risorsa di monitoraggio viene creata da questa PR.
+Il nuovo tetto giornaliero consente fino a 49.152 token aggiuntivi fra i due output per esecuzione. A [4,50 USD per milione di token di output Gemini 3.5 Flash Batch globale](https://cloud.google.com/model-garden/pricing) sono circa 6,64 USD in 30 esecuzioni a pieno incremento. Lo storico ridotto può abbassare il costo di input. Tenere conto di retry, concorrenza dei dossier, storage GCS dei prefissi separati, log, monitor indipendente e metriche. Verificare prezzi regionali e consumi prima del GO. Per le risorse aggiuntive introdotte dal monitor vedere la guida operativa.

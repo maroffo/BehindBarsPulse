@@ -1,0 +1,7 @@
+name: behindbars_prod_watchdog_heartbeat
+description: Complete BehindBars reconciliation runs
+filter: >
+  resource.type="cloud_run_revision"
+  AND resource.labels.service_name="behindbars-prod-watchdog"
+  AND resource.labels.location="europe-west1"
+  AND jsonPayload.event="watchdog_heartbeat"

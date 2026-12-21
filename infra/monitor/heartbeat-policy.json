@@ -1,0 +1,22 @@
+{
+  "displayName": "BehindBars prod | missing watchdog heartbeat",
+  "combiner": "OR",
+  "conditions": [{
+    "displayName": "No successful reconciliation in 15 minutes",
+    "conditionAbsent": {
+      "filter": "resource.type=\"cloud_run_revision\" AND metric.type=\"logging.googleapis.com/user/behindbars_prod_watchdog_heartbeat\"",
+      "aggregations": [{
+        "alignmentPeriod": "60s",
+        "perSeriesAligner": "ALIGN_SUM",
+        "crossSeriesReducer": "REDUCE_SUM"
+      }],
+      "duration":"900s",
+      "trigger":{"count":1}
+    }
+  }],
+  "alertStrategy":{"autoClose":"604800s","notificationPrompts":["OPENED","CLOSED"]},
+  "documentation":{
+    "mimeType":"text/markdown",
+    "content":"Mancano i controlli BehindBars. Verificare il job e servizio behindbars-prod-watchdog, la vista dei log dedicata e le autorizzazioni. Verificare direttamente i quattro job finché il controllo non riprende."
+  }
+}

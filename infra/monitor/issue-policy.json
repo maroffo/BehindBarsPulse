@@ -1,0 +1,26 @@
+{
+  "displayName": "BehindBars prod | scheduled job unresolved",
+  "combiner": "OR",
+  "conditions": [{
+    "displayName": "Unresolved execution by job and reason",
+    "conditionThreshold": {
+      "filter": "resource.type=\"cloud_run_revision\" AND metric.type=\"logging.googleapis.com/user/behindbars_prod_watchdog_issue\"",
+      "aggregations": [{
+        "alignmentPeriod": "600s",
+        "perSeriesAligner": "ALIGN_SUM",
+        "crossSeriesReducer": "REDUCE_SUM",
+        "groupByFields": ["metric.label.job","metric.label.reason"]
+      }],
+      "comparison": "COMPARISON_GT",
+      "thresholdValue": 0,
+      "duration": "60s",
+      "evaluationMissingData": "EVALUATION_MISSING_DATA_INACTIVE",
+      "trigger": {"count": 1}
+    }
+  }],
+  "alertStrategy": {"autoClose":"3600s","notificationPrompts":["OPENED","CLOSED"]},
+  "documentation": {
+    "mimeType": "text/markdown",
+    "content": "BehindBars, esecuzione non risolta. Verificare i log di behindbars-prod-watchdog con jsonPayload.event=watchdog_issue e controllare il primo slot aperto. Per weekly verificare lo stato SMTP prima di qualunque reinvio. [Runbook](https://github.com/maroffo/BehindBarsPulse/blob/main/docs/scheduled-jobs.md)"
+  }
+}

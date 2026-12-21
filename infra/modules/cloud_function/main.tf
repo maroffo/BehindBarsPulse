@@ -177,18 +177,20 @@ resource "google_cloudfunctions2_function" "process_batch" {
   }
 
   service_config {
-    max_instance_count    = 1
-    min_instance_count    = 0
-    available_memory      = "512M"
-    timeout_seconds       = 300
+    max_instance_count = 1
+    min_instance_count = 0
+    # Production deserializes and rewrites a large narrative context for each batch.
+    available_memory      = var.environment == "prod" ? "2Gi" : "512M"
+    available_cpu         = var.environment == "prod" ? "1" : null
+    timeout_seconds       = var.environment == "prod" ? 540 : 300
     service_account_email = google_service_account.function.email
 
     environment_variables = {
-      GCS_BUCKET          = var.gcs_bucket
-      DB_HOST             = var.db_host
-      DB_NAME             = var.db_name
-      DB_USER             = var.db_user
-      DB_PASSWORD_SECRET  = "${var.db_password_secret_name}/versions/latest"
+      GCS_BUCKET         = var.gcs_bucket
+      DB_HOST            = var.db_host
+      DB_NAME            = var.db_name
+      DB_USER            = var.db_user
+      DB_PASSWORD_SECRET = "${var.db_password_secret_name}/versions/latest"
     }
 
     vpc_connector                 = var.vpc_connector_id
