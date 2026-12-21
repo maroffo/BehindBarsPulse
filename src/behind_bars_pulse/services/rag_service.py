@@ -1,12 +1,9 @@
 # ABOUTME: RAG service for retrieving historical context using embeddings.
 # ABOUTME: Connects pgvector similarity search with bulletin and newsletter pipelines.
 
-import asyncio
-import structlog
-from datetime import date
-from typing import Any
 
-from sqlalchemy import select, create_engine
+import structlog
+from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -44,12 +41,12 @@ class RAGService:
             A formatted markdown string representing the historical context,
             or an empty string if no context is found.
         """
-        log.info("retrieving_rag_context_async", query_preview=query_text[:60])
-        
+        log.info("retrieving_rag_context_async", query_length=len(query_text))
+
         try:
             # Generate embedding for the query
             query_embedding = await self.embedding_service.generate_embedding(query_text)
-            
+
             # Query the editorial comments repository
             repo = EditorialCommentRepository(session)
             similar_comments_with_scores, _ = await repo.search_by_embedding(
@@ -57,15 +54,15 @@ class RAGService:
                 threshold=threshold,
                 limit=limit,
             )
-            
+
             if not similar_comments_with_scores:
                 log.info("rag_context_empty")
                 return ""
 
             return self._format_context(similar_comments_with_scores)
-            
+
         except Exception as e:
-            log.exception("rag_retrieval_async_failed", error=str(e))
+            log.error("rag_retrieval_async_failed", error_type=type(e).__name__)
             return ""
 
     def retrieve_historical_context_sync(
@@ -87,8 +84,8 @@ class RAGService:
             A formatted markdown string representing the historical context,
             or an empty string if no context is found.
         """
-        log.info("retrieving_rag_context_sync", query_preview=query_text[:60])
-        
+        log.info("retrieving_rag_context_sync", query_length=len(query_text))
+
         if not self.settings.database_url:
             log.warning("no_database_url_configured_for_rag")
             return ""
@@ -96,15 +93,15 @@ class RAGService:
         try:
             # Generate embedding synchronously using the synchronous _embed_query method
             query_embedding = self.embedding_service._embed_query(query_text)
-            
+
             # Query the DB using sync SQLAlchemy engine
             sync_url = make_sync_url(self.settings.database_url)
             engine = create_engine(sync_url)
-            
+
             with Session(engine) as session:
                 distance = EditorialComment.embedding.cosine_distance(query_embedding)
                 similarity = (1 - distance).label("similarity")
-                
+
                 results = session.execute(
                     select(EditorialComment, similarity)
                     .where(EditorialComment.embedding.isnot(None))
@@ -112,17 +109,17 @@ class RAGService:
                     .order_by(distance)
                     .limit(limit)
                 ).all()
-                
+
                 if not results:
                     log.info("rag_context_empty")
                     return ""
-                
+
                 # Convert results tuple (comment, similarity) to match repo structure
                 similar_comments_with_scores = [(row[0], float(row[1])) for row in results]
                 return self._format_context(similar_comments_with_scores)
-                
+
         except Exception as e:
-            log.exception("rag_retrieval_sync_failed", error=str(e))
+            log.error("rag_retrieval_sync_failed", error_type=type(e).__name__)
             return ""
 
     def _format_context(self, items: list[tuple[EditorialComment, float]]) -> str:
@@ -135,17 +132,25 @@ class RAGService:
             "Usali per tessere collegamenti storici, mostrare la continuazione di trend, "
             "o fare riferimento a notizie passate se pertinente:\n"
         )
-        
+
         for comment, score in items:
-            source_label = "Bollettino Quotidiano" if comment.source_type == "bulletin" else "Newsletter Settimanale"
+            source_label = (
+                "Bollettino Quotidiano"
+                if comment.source_type == "bulletin"
+                else "Newsletter Settimanale"
+            )
             date_str = comment.source_date.strftime("%d/%m/%Y")
             category_str = f" nella categoria '{comment.category}'" if comment.category else ""
-            
-            blocks.append(f"**Da {source_label} del {date_str}{category_str} (Rilevanza Semantica: {score:.1%}):**")
+
+            blocks.append(
+                f"**Da {source_label} del {date_str}{category_str} (Rilevanza Semantica: {score:.1%}):**"
+            )
             # Indent content slightly for readability
-            indented_content = "\n".join(f"> {line}" for line in comment.content.strip().split("\n"))
+            indented_content = "\n".join(
+                f"> {line}" for line in comment.content.strip().split("\n")
+            )
             blocks.append(indented_content)
             blocks.append("")  # Blank line separator
-            
+
         blocks.append("---")
         return "\n".join(blocks)

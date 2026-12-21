@@ -1,6 +1,7 @@
 # ABOUTME: Analytical services for prison data correlation and anomaly detection.
 # ABOUTME: Calculates Pearson correlation coefficients and rolling Z-score anomalies.
 
+import asyncio
 import math
 import structlog
 from collections import defaultdict
@@ -574,7 +575,9 @@ class AnalyticsService:
                 keywords = old_cache[m]
             else:
                 titles = monthly_titles[m]
-                keywords = ai_svc.generate_monthly_themes(month_label=label, titles=titles)
+                keywords = await asyncio.to_thread(
+                    ai_svc.generate_monthly_themes, month_label=label, titles=titles
+                )
 
             trend_records.append({
                 "month": m,

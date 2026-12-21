@@ -499,3 +499,21 @@ class TestWeeklyTemplateArticleLinks:
         # Should render normally without errors
         assert "Arc One" in html
         assert "Summary of arc one." in html
+
+
+def test_smtp_partial_failure_does_not_log_recipients(
+    sender, sample_weekly_dict_with_articles, capsys
+):
+    recipients = ["first@example.invalid", "second@example.invalid"]
+    with patch("smtplib.SMTP") as smtp:
+        smtp.return_value.sendmail.side_effect = [{}, OSError("mock SMTP failure")]
+        with pytest.raises(OSError):
+            sender.send(
+                sample_weekly_dict_with_articles,
+                recipients=recipients,
+                html_template="weekly_digest_template.html",
+                txt_template="weekly_digest_template.txt",
+            )
+        assert smtp.return_value.sendmail.call_count == 2
+        smtp.return_value.quit.assert_called_once()
+    assert "@example.invalid" not in capsys.readouterr().out

@@ -6,18 +6,58 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any
+from typing import Annotated, Any
 
 import structlog
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from sqlalchemy import create_engine, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
 
 from behind_bars_pulse.ai.prompts import WEEKLY_DIGEST_PROMPT
 from behind_bars_pulse.ai.service import AIService
-from behind_bars_pulse.config import Settings, get_settings
+from behind_bars_pulse.config import Settings, get_settings, make_sync_url
+from behind_bars_pulse.db.models import Bulletin, Subscriber, WeeklyDigest
+from behind_bars_pulse.email.sender import EmailSender
 from behind_bars_pulse.models import NewsletterContext
 from behind_bars_pulse.narrative.models import NarrativeContext
 from behind_bars_pulse.narrative.storage import NarrativeStorage
 
 log = structlog.get_logger()
+
+
+class NoBulletinsError(ValueError):
+    """The selected week contains no daily bulletins."""
+
+
+class WeeklyDeliveryUncertain(RuntimeError):
+    """Sending started or a legacy digest exists. Automatic replay is unsafe."""
+
+
+_NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_Heading = Annotated[_NonEmpty, Field(max_length=500)]
+
+
+class _Arc(BaseModel):
+    arc_title: _NonEmpty
+    summary: _NonEmpty
+    article_refs: list[Annotated[int, Field(strict=True, ge=0)]]
+    key_developments: list[_NonEmpty] = Field(default_factory=list)
+    outlook: str = ""
+
+
+class _Event(BaseModel):
+    event: _NonEmpty
+    date: date
+    significance: str = ""
+
+
+class _WeeklyResponse(BaseModel):
+    weekly_title: _Heading
+    weekly_subtitle: _Heading
+    narrative_arcs: list[_Arc] = Field(min_length=1)
+    weekly_reflection: _NonEmpty
+    upcoming_events: list[_Event]
 
 
 class WeeklyDigestContent:
@@ -69,7 +109,7 @@ class WeeklyDigestGenerator:
         )
 
         if not bulletins:
-            raise ValueError("No bulletins found for weekly digest")
+            raise NoBulletinsError("No bulletins found for weekly digest")
 
         daily_summaries = self._build_summaries_from_bulletins(bulletins)
         log.info("daily_summaries_loaded", count=len(daily_summaries))
@@ -94,20 +134,36 @@ class WeeklyDigestGenerator:
         response = self.ai_service._generate(
             prompt=json.dumps(prompt_data, indent=2, ensure_ascii=False),
             system_prompt=WEEKLY_DIGEST_PROMPT,
+            response_schema=_WeeklyResponse.model_json_schema(),
+            sleep_after=False,
         )
 
-        result = json.loads(response)
+        try:
+            parsed = self.ai_service._parse_json_response(response)
+            result = _WeeklyResponse.model_validate(parsed)
+            arcs = [arc.model_dump() for arc in result.narrative_arcs]
+            if any(
+                idx >= len(all_articles)
+                for arc in result.narrative_arcs
+                for idx in arc.article_refs
+            ):
+                raise ValueError("Unknown article reference")
+        except ValueError as exc:
+            log.error(
+                "weekly_response_invalid",
+                error_type=type(exc).__name__,
+                response_length=len(response),
+                validation_errors=exc.error_count() if isinstance(exc, ValidationError) else None,
+            )
+            raise
+
         log.info("weekly_digest_generated")
-
-        # Resolve article_refs indices to full article objects
-        narrative_arcs = _resolve_article_refs(result.get("narrative_arcs", []), all_articles)
-
         return WeeklyDigestContent(
-            weekly_title=result.get("weekly_title", "Digest Settimanale"),
-            weekly_subtitle=result.get("weekly_subtitle", ""),
-            narrative_arcs=narrative_arcs,
-            weekly_reflection=result.get("weekly_reflection", ""),
-            upcoming_events=result.get("upcoming_events", []),
+            weekly_title=result.weekly_title,
+            weekly_subtitle=result.weekly_subtitle,
+            narrative_arcs=_resolve_article_refs(arcs, all_articles),
+            weekly_reflection=result.weekly_reflection,
+            upcoming_events=[event.model_dump(mode="json") for event in result.upcoming_events],
         )
 
     def _build_summaries_from_bulletins(
@@ -375,91 +431,119 @@ def run_weekly_pipeline(
     reference_date: date,
     settings: Settings | None = None,
 ) -> WeeklyPipelineResult:
-    """Run the full weekly digest pipeline: load data, generate, save to DB.
-
-    Loads bulletins and subscribers from the database, generates the weekly
-    digest via AI, saves the digest to DB (replacing any existing one for
-    the same week_end), and returns the result for callers to send or preview.
-
-    Raises:
-        ValueError: If no bulletins found for the given week.
-    """
-    from sqlalchemy import create_engine, select
-    from sqlalchemy.orm import Session, sessionmaker
-
-    from behind_bars_pulse.config import make_sync_url
-    from behind_bars_pulse.db.models import Bulletin as BulletinORM
-    from behind_bars_pulse.db.models import Subscriber
-    from behind_bars_pulse.db.models import WeeklyDigest as WeeklyDigestORM
-
+    """Load and generate a digest. Previews never claim a delivery or change the archive."""
     settings = settings or get_settings()
-    generator = WeeklyDigestGenerator(settings)
-    lookback = generator.settings.weekly_lookback_days
-    week_end = reference_date
-    week_start = reference_date - timedelta(days=lookback - 1)
-
-    sync_url = make_sync_url(settings.database_url)
-    engine = create_engine(sync_url)
+    week_start = reference_date - timedelta(days=settings.weekly_lookback_days - 1)
+    engine = create_engine(make_sync_url(settings.database_url))
     try:
-        SessionLocal = sessionmaker(bind=engine)
-
-        with SessionLocal() as session:
-            bulletins = list(
-                session.execute(
-                    select(BulletinORM)
-                    .where(
-                        BulletinORM.issue_date >= week_start,
-                        BulletinORM.issue_date <= week_end,
-                    )
-                    .order_by(BulletinORM.issue_date.asc())
-                )
-                .scalars()
-                .all()
-            )
-
-            recipients = list(
-                session.execute(
-                    select(Subscriber.email)
-                    .where(Subscriber.confirmed == True)  # noqa: E712
-                    .where(Subscriber.unsubscribed_at.is_(None))
-                )
-                .scalars()
-                .all()
-            )
-
-        log.info("weekly_data_loaded", bulletins=len(bulletins), recipients=len(recipients))
-
-        content = generator.generate(bulletins=bulletins, reference_date=reference_date)
-        email_context = generator.build_email_context(content, week_start, week_end)
-
-        # Save WeeklyDigest to DB (atomic: delete + add in one transaction)
         with Session(engine) as session:
-            existing = (
-                session.query(WeeklyDigestORM).filter(WeeklyDigestORM.week_end == week_end).first()
+            bulletins = list(
+                session.scalars(
+                    select(Bulletin)
+                    .where(Bulletin.issue_date.between(week_start, reference_date))
+                    .order_by(Bulletin.issue_date)
+                )
             )
-            if existing:
-                session.delete(existing)
-                session.flush()
-
-            digest = WeeklyDigestORM(
-                week_start=week_start,
-                week_end=week_end,
-                title=content.weekly_title,
-                subtitle=content.weekly_subtitle or None,
-                narrative_arcs=content.narrative_arcs,
-                weekly_reflection=content.weekly_reflection,
-                upcoming_events=content.upcoming_events,
+            log.info("weekly_data_loaded", bulletins=len(bulletins))
+            if not bulletins:
+                raise NoBulletinsError("No bulletins found for weekly digest")
+            recipients = list(
+                session.scalars(
+                    select(Subscriber.email)
+                    .where(Subscriber.confirmed.is_(True), Subscriber.unsubscribed_at.is_(None))
+                    .distinct()
+                )
             )
-            session.add(digest)
-            session.commit()
-            log.info("weekly_digest_saved", week_end=week_end.isoformat(), id=digest.id)
     finally:
         engine.dispose()
 
+    generator = WeeklyDigestGenerator(settings)
+    content = generator.generate(bulletins=bulletins, reference_date=reference_date)
     return WeeklyPipelineResult(
         content=content,
-        email_context=email_context,
+        email_context=generator.build_email_context(content, week_start, reference_date),
         recipients=recipients,
         week_start=week_start,
-        week_end=week_end,
+        week_end=reference_date,
     )
+
+
+def _existing_delivery(status: str) -> str:
+    if status == "sent":
+        return "already_sent"
+    if status == "no_subscribers":
+        return status
+    # Covers crashes, partial SMTP delivery, lost acknowledgement and pre-migration rows.
+    raise WeeklyDeliveryUncertain("Verify delivery before any manual recovery")
+
+
+def deliver_weekly(reference_date: date, settings: Settings | None = None) -> str:
+    """Claim week_end atomically before handing any message to SMTP, for API and CLI."""
+    settings = settings or get_settings()
+    engine = create_engine(make_sync_url(settings.database_url))
+    status_query = select(WeeklyDigest.delivery_status).where(
+        WeeklyDigest.week_end == reference_date
+    )
+    stage = "lookup"
+    try:
+        with Session(engine) as session:
+            status = session.scalar(status_query)
+            if status is not None:
+                return _existing_delivery(status)
+
+        stage = "generate"
+        result = run_weekly_pipeline(reference_date, settings)
+        content = result.content
+        stage = "save"
+        with Session(engine) as session:
+            digest_id = session.scalar(
+                insert(WeeklyDigest)
+                .values(
+                    week_start=result.week_start,
+                    week_end=result.week_end,
+                    title=content.weekly_title,
+                    subtitle=content.weekly_subtitle,
+                    narrative_arcs=content.narrative_arcs,
+                    weekly_reflection=content.weekly_reflection,
+                    upcoming_events=content.upcoming_events,
+                    delivery_status="sending" if result.recipients else "no_subscribers",
+                )
+                .on_conflict_do_nothing(index_elements=[WeeklyDigest.week_end])
+                .returning(WeeklyDigest.id)
+            )
+            if digest_id is None:
+                return _existing_delivery(session.execute(status_query).scalar_one())
+            session.commit()
+        log.info("weekly_digest_saved", week_end=reference_date.isoformat(), id=digest_id)
+        if not result.recipients:
+            return "no_subscribers"
+
+        stage = "send"
+        EmailSender(settings).send(
+            result.email_context,
+            recipients=result.recipients,
+            html_template="weekly_digest_template.html",
+            txt_template="weekly_digest_template.txt",
+        )
+        stage = "confirm"
+        with Session(engine) as session:
+            session.execute(
+                update(WeeklyDigest)
+                .where(WeeklyDigest.id == digest_id, WeeklyDigest.delivery_status == "sending")
+                .values(delivery_status="sent")
+                .returning(WeeklyDigest.id)
+            ).scalar_one()
+            session.commit()
+        return "sent"
+    except NoBulletinsError:
+        raise
+    except Exception as exc:
+        log.error(
+            "weekly_delivery_failed",
+            stage=stage,
+            error_type=type(exc).__name__,
+            week_end=reference_date.isoformat(),
+        )
+        raise
+    finally:
+        engine.dispose()

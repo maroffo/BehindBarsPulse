@@ -37,18 +37,18 @@ class SubscriberService:
         if existing:
             if existing.unsubscribed_at:
                 # Resubscribe: reset unsubscribed_at, generate new token, require re-confirmation
-                log.info("resubscribing", email=email)
+                log.info("resubscribing")
                 existing.unsubscribed_at = None
                 existing.confirmed = False
                 existing.confirmed_at = None
                 existing.token = self._generate_token()
                 return await self.repo.save(existing)
             elif existing.confirmed:
-                log.warning("already_subscribed", email=email)
+                log.warning("already_subscribed")
                 raise ValueError(f"Email {email} is already subscribed")
             else:
                 # Pending confirmation - just return existing (they can use same link)
-                log.info("subscription_pending", email=email)
+                log.info("subscription_pending")
                 return existing
 
         # New subscriber
@@ -59,7 +59,7 @@ class SubscriberService:
             subscribed_at=datetime.now(UTC),
         )
         saved = await self.repo.save(subscriber)
-        log.info("subscriber_created", email=email, id=saved.id)
+        log.info("subscriber_created")
         return saved
 
     async def confirm_subscriber(self, token: str) -> Subscriber | None:
@@ -74,18 +74,18 @@ class SubscriberService:
         subscriber = await self.repo.get_by_token(token)
 
         if not subscriber:
-            log.warning("confirm_invalid_token", token=token[:8] + "...")
+            log.warning("confirm_invalid_token")
             return None
 
         if subscriber.confirmed:
-            log.info("already_confirmed", email=subscriber.email)
+            log.info("already_confirmed")
             return subscriber
 
         subscriber.confirmed = True
         subscriber.confirmed_at = datetime.now(UTC)
         await self.repo.save(subscriber)
 
-        log.info("subscriber_confirmed", email=subscriber.email)
+        log.info("subscriber_confirmed")
         return subscriber
 
     async def unsubscribe(self, token: str) -> Subscriber | None:
@@ -100,17 +100,17 @@ class SubscriberService:
         subscriber = await self.repo.get_by_token(token)
 
         if not subscriber:
-            log.warning("unsubscribe_invalid_token", token=token[:8] + "...")
+            log.warning("unsubscribe_invalid_token")
             return None
 
         if subscriber.unsubscribed_at:
-            log.info("already_unsubscribed", email=subscriber.email)
+            log.info("already_unsubscribed")
             return subscriber
 
         subscriber.unsubscribed_at = datetime.now(UTC)
         await self.repo.save(subscriber)
 
-        log.info("subscriber_unsubscribed", email=subscriber.email)
+        log.info("subscriber_unsubscribed")
         return subscriber
 
     async def get_active_subscribers(self) -> list[Subscriber]:

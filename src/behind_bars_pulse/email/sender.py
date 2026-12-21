@@ -83,7 +83,7 @@ class EmailSender:
         if not recipients:
             recipients = [self.settings.default_recipient]
 
-        log.info("sending_newsletter", subject=subject, recipient_count=len(recipients))
+        log.info("sending_newsletter", recipient_count=len(recipients))
 
         # Render templates
         html_tpl = self.jinja_env.get_template(html_tpl_name)
@@ -138,7 +138,6 @@ class EmailSender:
             )
 
             for recipient in recipients:
-                log.info("sending_to", recipient=recipient)
                 server.sendmail(
                     message["From"],
                     recipient,
@@ -234,7 +233,7 @@ class EmailSender:
             to_email: Email address to send confirmation to.
             confirm_url: Full URL for confirming the subscription.
         """
-        log.info("sending_confirmation_email", to=to_email)
+        log.info("sending_confirmation_email")
 
         template_context = {"confirm_url": confirm_url}
 

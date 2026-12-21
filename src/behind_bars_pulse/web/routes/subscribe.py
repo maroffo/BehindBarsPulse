@@ -1,6 +1,8 @@
 # ABOUTME: Subscription routes for newsletter signup flow.
 # ABOUTME: Handles subscribe, confirm, and unsubscribe actions.
 
+import asyncio
+
 import structlog
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
@@ -41,15 +43,15 @@ async def subscribe(
         # Send confirmation email
         confirm_url = f"{settings.app_base_url}/confirm/{subscriber.token}"
         sender = EmailSender(settings)
-        sender.send_confirmation_email(subscriber.email, confirm_url)
+        await asyncio.to_thread(sender.send_confirmation_email, subscriber.email, confirm_url)
 
-        log.info("subscription_created", email=email)
+        log.info("subscription_created")
 
     except ValueError:
         # Email already exists - log but don't reveal to user (prevents enumeration)
-        log.debug("subscribe_duplicate", email=email)
-    except Exception:
-        log.exception("subscribe_email_send_failed", email=email)
+        log.debug("subscribe_duplicate")
+    except Exception as exc:
+        log.error("subscribe_email_send_failed", error_type=type(exc).__name__)
         error_msg = (
             "Si è verificato un errore nell'invio dell'email di conferma. "
             "Riprova tra qualche minuto."
@@ -89,14 +91,14 @@ async def confirm(
     subscriber = await service.confirm_subscriber(token)
 
     if subscriber:
-        log.info("subscription_confirmed", email=subscriber.email)
+        log.info("subscription_confirmed")
         return templates.TemplateResponse(
             request=request,
             name="confirm_success.html",
             context={},
         )
     else:
-        log.warning("confirm_invalid_token", token=token[:8] + "...")
+        log.warning("confirm_invalid_token")
         return templates.TemplateResponse(
             request=request,
             name="unsubscribe.html",
@@ -145,7 +147,7 @@ async def unsubscribe_post(
     subscriber = await service.unsubscribe(token)
 
     if subscriber:
-        log.info("unsubscribed", email=subscriber.email)
+        log.info("unsubscribed")
         return templates.TemplateResponse(
             request=request,
             name="unsubscribe.html",

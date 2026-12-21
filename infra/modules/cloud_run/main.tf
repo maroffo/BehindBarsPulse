@@ -173,7 +173,7 @@ resource "google_cloud_run_v2_service" "main" {
 
   template {
     service_account = google_service_account.cloud_run.email
-    timeout         = "900s" # 15 minutes for newsletter generation
+    timeout         = "1800s" # Cover the longest Scheduler request (weekly)
 
     scaling {
       min_instance_count = var.min_instances
@@ -305,7 +305,10 @@ resource "google_cloud_run_v2_service" "main" {
         http_get {
           path = "/api/health"
         }
-        period_seconds = 30
+        # Keep probing the serving event loop, with room for short scheduling delays.
+        timeout_seconds   = 5
+        period_seconds    = 30
+        failure_threshold = 3
       }
     }
 

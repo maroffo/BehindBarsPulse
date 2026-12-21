@@ -270,7 +270,7 @@ class AIService:
                 "empty_generation_result",
                 chunk_count=chunk_count,
                 finish_reason=str(finish_reason) if finish_reason else "unknown",
-                prompt_preview=prompt[:200] if len(prompt) > 200 else prompt,
+                prompt_length=len(prompt),
             )
 
         if sleep_after and self.settings.ai_sleep_between_calls > 0:
@@ -292,7 +292,7 @@ class AIService:
         """
         # Match ```json or ``` at start and ``` at end
         pattern = r"^```(?:json)?\s*\n?(.*?)\n?```$"
-        match = re.match(pattern, text.strip(), re.DOTALL)
+        match = re.match(pattern, text.strip(), re.DOTALL | re.IGNORECASE)
         if match:
             return match.group(1).strip()
         return text.strip()
@@ -306,10 +306,12 @@ class AIService:
         Returns:
             JSON text with trailing commas removed.
         """
-        # Remove trailing commas before } or ]
-        text = re.sub(r",\s*}", "}", text)
-        text = re.sub(r",\s*]", "]", text)
-        return text
+        # Match quoted strings as a whole so punctuation in prose stays intact.
+        return re.sub(
+            r'("(?:[^"\\]|\\.)*")|,\s*(?=[}\]])',
+            lambda match: match.group(1) or "",
+            text,
+        )
 
     def _unescape_html_entities(self, data: Any) -> Any:
         """Recursively unescape HTML entities in parsed JSON data.
@@ -353,19 +355,15 @@ class AIService:
             raise ValueError("LLM returned empty response")
 
         cleaned = self._strip_markdown_fences(response)
-        cleaned = self._fix_json_trailing_commas(cleaned)
-
         try:
-            data = json.loads(cleaned)
+            try:
+                data = json.loads(cleaned)
+            except json.JSONDecodeError:
+                data = json.loads(self._fix_json_trailing_commas(cleaned))
             # Unescape HTML entities (LLMs sometimes return &#39; instead of ')
             return self._unescape_html_entities(data)
         except json.JSONDecodeError as e:
-            # Log the problematic response for debugging
-            log.error(
-                "json_parse_failed",
-                error=str(e),
-                response_preview=cleaned[:500] if len(cleaned) > 500 else cleaned,
-            )
+            log.error("json_parse_failed", position=e.pos, response_length=len(response))
             raise
 
     def generate_press_review(
@@ -398,8 +396,7 @@ class AIService:
             response_schema=schema,
         )
 
-        # With structured output, response is guaranteed valid JSON
-        raw_categories = json.loads(response)
+        raw_categories = self._parse_json_response(response)
         return [PressReviewCategory(**cat) for cat in raw_categories]
 
     def generate_newsletter_content(
@@ -547,7 +544,7 @@ class AIService:
         Returns:
             ArticleInfo with extracted metadata.
         """
-        log.debug("extracting_article_info", content_preview=content[:50])
+        log.debug("extracting_article_info", content_length=len(content))
 
         response = self._generate(
             prompt=content,
@@ -851,7 +848,12 @@ class AIService:
         """
         from pydantic import TypeAdapter
 
-        log.info("generating_bulletin", article_count=len(articles), issue_date=issue_date, has_rag_context=historical_context is not None)
+        log.info(
+            "generating_bulletin",
+            article_count=len(articles),
+            issue_date=issue_date,
+            has_rag_context=historical_context is not None,
+        )
 
         # Prepare articles for the prompt
         articles_data = []
@@ -886,7 +888,7 @@ class AIService:
             response_schema=schema,
         )
 
-        return BulletinContent(**json.loads(response))
+        return BulletinContent.model_validate(self._parse_json_response(response))
 
     def generate_facility_dossier(
         self,
@@ -927,6 +929,7 @@ class AIService:
             prompt=prompt,
             system_prompt=FACILITY_DOSSIER_PROMPT,
             response_mime_type="text/plain",  # Plain text markdown report
+            sleep_after=False,
         )
 
         return response
@@ -968,6 +971,6 @@ class AIService:
                 return [str(t) for t in themes[:3]]
         except Exception as e:
             log.warning("failed_to_parse_monthly_themes", error=str(e))
-            
+
         # Fallback in case of parse failure
         return ["Notizie Generali", "Gestione Penitenziaria", "Criticità Carcerarie"]
